@@ -1,4 +1,4 @@
-import hashlib, json, os, queue, re, subprocess, sys, threading, urllib.parse, urllib.request, zipfile
+import base64, hashlib, json, os, queue, re, subprocess, sys, threading, urllib.parse, urllib.request, zipfile
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -59,11 +59,35 @@ def cookie_problem(text):
     return ""
 
 
+def parse_time(hours, minutes, seconds):
+    """Total seconds from the three boxes; None if all are blank. Raises ValueError."""
+    parts = [x.strip() for x in (hours, minutes, seconds)]
+    if not any(parts):
+        return None
+    total = 0.0
+    for part, pattern in zip(parts, (r"\d*", r"\d*", r"(\d+(\.\d+)?)?")):
+        if not re.fullmatch(pattern, part):
+            raise ValueError(part)
+        total = total * 60 + float(part or 0)
+    return total
+
+
+def clock(seconds):
+    hours, rest = divmod(int(seconds), 3600)
+    minutes, seconds = divmod(rest, 60)
+    return f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes}:{seconds:02d}"
+
+
 def build_command(job):
     playlist = job["kind"] == "playlist"
     name = "%(channel,uploader,artist|Unknown channel).60s - %(title).120s.%(ext)s"
     if playlist:
         name = "%(playlist_title,playlist|Playlist).50s - %(playlist_index)02d - " + name
+    trim = job.get("trim")
+    if trim:  # a separate name, so a trimmed copy never clashes with the full file
+        start, end = trim
+        tag = f"{start:g}s-" + ("end" if end is None else f"{end:g}s")
+        name = name.replace(".%(ext)s", f" (trim {tag}).%(ext)s")
     cmd = [str(BIN / "yt-dlp.exe"), "--ffmpeg-location", str(BIN), "--remote-components", "ejs:github",
            "--encoding", "utf-8", "--windows-filenames", "--newline", "--progress",
            "--replace-in-metadata", "channel,uploader", " - Topic$", "",
@@ -76,6 +100,9 @@ def build_command(job):
     else:
         cmd += ["--no-playlist"]
     cmd += job["cookies"]
+    if trim:
+        cmd += ["--download-sections", f"*{start:g}-" + ("inf" if end is None else f"{end:g}"),
+                "--force-keyframes-at-cuts"]
     if job["audio"]:
         cmd += ["-x", "--audio-format", "mp3", "--embed-metadata"]
     else:
@@ -160,8 +187,9 @@ class App:
         self.pending, self.current, self.last_clip = queue.Queue(), None, ""
         self.entries, self.checked, self.loaded = [], set(), None
         root.title("YTGrab Desktop")
-        root.geometry("780x720")
-        root.minsize(700, 640)
+        tall = root.winfo_screenheight() - 80
+        root.geometry(f"780x{min(880, tall)}")
+        root.minsize(700, min(760, tall))
         apply_theme(root)
         self.url, self.kind = tk.StringVar(), tk.StringVar(value="video")
         self.quality, self.form = tk.StringVar(value="Best"), tk.StringVar(value="video")
@@ -198,6 +226,27 @@ class App:
         self.cookie_button = ttk.Button(opts, command=self.cookie_setup)
         self.cookie_button.pack(side="right")
         self.show_cookie_source()
+
+        self.opts = opts
+        self.trim_start = [tk.StringVar() for _ in range(3)]
+        self.trim_end = [tk.StringVar() for _ in range(3)]
+        self.trim_box = ttk.Frame(main)
+        for col, text in enumerate(("Hour", "Minute", "Second"), 1):
+            ttk.Label(self.trim_box, text=text, foreground=MUTED).grid(row=0, column=col)
+        for row, (text, group) in enumerate((("Trim start", self.trim_start), ("Trim end", self.trim_end)), 1):
+            ttk.Label(self.trim_box, text=text).grid(row=row, column=0, sticky="w", padx=(0, 8))
+            for col, var in enumerate(group, 1):
+                ttk.Entry(self.trim_box, textvariable=var, width=7, justify="center").grid(row=row, column=col, padx=3, pady=2)
+        ttk.Label(self.trim_box, text="Leave blank for the whole thing", foreground=MUTED).grid(row=1, column=4, rowspan=2, padx=8)
+
+        # preview card: thumbnail, title, channel, length
+        self.preview = ttk.Frame(main)
+        self.thumb = ttk.Label(self.preview)
+        self.thumb.pack(side="left", padx=(0, 12))
+        self.info = ttk.Label(self.preview, justify="left", wraplength=500)
+        self.info.pack(side="left", anchor="w")
+        self.preview_key, self.preview_timer, self.duration = None, None, None
+        self.previews = queue.Queue()
 
         self.picker = ttk.Frame(main)
         tools = ttk.Frame(self.picker)
@@ -243,7 +292,7 @@ class App:
         box.pack(fill="both", expand=True)
         self.files.bind("<Double-1>", lambda e: self.open_file())
 
-        self.url.trace_add("write", lambda *a: self.forget_playlist())
+        self.url.trace_add("write", lambda *a: (self.forget_playlist(), self.schedule_preview()))
         self.show_files()
         self.refresh()
         threading.Thread(target=self.worker, daemon=True).start()
@@ -252,7 +301,73 @@ class App:
     def is_audio(self):
         return self.kind.get() == "audio" or (self.kind.get() == "playlist" and self.form.get() == "audio")
 
+    def schedule_preview(self):
+        if self.preview_timer:
+            self.root.after_cancel(self.preview_timer)
+        self.preview_timer = self.root.after(700, self.load_preview)
+
+    def load_preview(self):
+        self.preview_timer = None
+        url = clean_url(self.url.get()) if self.url.get().strip() else ""
+        playlist = self.kind.get() == "playlist"
+        key = (url, playlist) if url else None
+        if key == self.preview_key:
+            return
+        self.preview_key, self.duration = key, None
+        self.thumb.config(image="")
+        if not key:
+            return self.preview.pack_forget()
+        self.info.config(text="Loading preview...")
+        self.preview.pack(fill="x", pady=(10, 0), before=self.opts)
+        cmd = [str(BIN / "yt-dlp.exe"), "--flat-playlist", "-J", "--encoding", "utf-8",
+               *cookie_args(self.cookie_source, self.cookie_file)]
+        cmd += ["--yes-playlist", "--playlist-end", "1"] if playlist else ["--no-playlist"]
+
+        def run():
+            info, image = None, None
+            try:
+                done = subprocess.run(cmd + ["--", url], capture_output=True, text=True, encoding="utf-8",
+                                      errors="replace", creationflags=NO_WINDOW, timeout=60)
+                info = json.loads(done.stdout)
+                thumbs = info.get("thumbnails") or [{}]
+                address = info.get("thumbnail") or thumbs[-1].get("url")
+                with urllib.request.urlopen(address, timeout=20) as reply:
+                    data = reply.read(5_000_000)
+                # Tk can't show JPG or WebP, so FFmpeg converts and resizes to PNG
+                image = subprocess.run([str(BIN / "ffmpeg.exe"), "-loglevel", "error", "-i", "pipe:0",
+                                        "-vf", "scale=160:-1", "-frames:v", "1", "-c:v", "png",
+                                        "-f", "image2pipe", "pipe:1"], input=data, capture_output=True,
+                                       creationflags=NO_WINDOW, timeout=30).stdout
+            except (OSError, ValueError, TypeError, AttributeError, subprocess.TimeoutExpired):
+                pass
+            self.previews.put((key, info, image))
+        threading.Thread(target=run, daemon=True).start()
+
+    def show_preview(self, key, info, image):
+        if key != self.preview_key:  # the link changed while loading
+            return
+        if not isinstance(info, dict):
+            return self.info.config(text="No preview available.")
+        lines = [info.get("title") or "Untitled"]
+        if not key[1]:
+            lines.append(info.get("channel") or info.get("uploader") or "Unknown channel")
+            self.duration = info.get("duration")
+            if self.duration:
+                lines.append(f"Length: {clock(self.duration)}")
+        self.info.config(text="\n".join(lines))
+        if image:
+            try:
+                self.photo = tk.PhotoImage(data=base64.b64encode(image))
+                self.thumb.config(image=self.photo)
+            except tk.TclError:
+                pass
+
     def refresh(self):
+        self.schedule_preview()
+        if self.kind.get() == "playlist":
+            self.trim_box.pack_forget()
+        else:
+            self.trim_box.pack(fill="x", pady=(8, 0), after=self.opts)
         for w in (self.form_box, self.quality_box, self.picker):
             w.pack_forget()
         if self.kind.get() == "playlist":
@@ -432,17 +547,31 @@ class App:
             return self.load_playlist(url)
         if kind == "playlist" and not self.checked:
             return self.status.set("Select at least one video.")
-        label = url
+        label, trim = url, None
+        if kind != "playlist":
+            try:
+                start, end = (parse_time(*(v.get() for v in group)) for group in (self.trim_start, self.trim_end))
+            except ValueError:
+                return self.status.set("Use numbers only in the trim boxes.")
+            if end is not None and end <= (start or 0):
+                return self.status.set("The trim end must be after the start.")
+            if self.duration and max(start or 0, end or 0) > self.duration + 1:
+                return self.status.set(f"The video is only {clock(self.duration)} long.")
+            if start or end is not None:
+                trim = (start or 0, end)
+                label = f"{url} (trimmed)"
         if kind == "playlist":
             url, title = self.loaded
             label = f"{title} ({len(self.checked)} items)"
         job = {"url": url, "kind": kind, "audio": self.is_audio(), "quality": self.quality.get(),
                "folder": self.folders[kind].get(), "items": ",".join(map(str, sorted(self.checked))),
-               "cookies": cookie_args(self.cookie_source, self.cookie_file), "state": "Waiting", "proc": None}
+               "cookies": cookie_args(self.cookie_source, self.cookie_file), "state": "Waiting", "proc": None, "trim": trim}
         iid = self.tree.insert("", 0, values=(label, "Waiting"))
         self.jobs[iid] = job
         self.pending.put(iid)
         self.url.set("")
+        for var in self.trim_start + self.trim_end:
+            var.set("")
         self.status.set("Added to the queue.")
 
     def set_state(self, iid, state):
@@ -562,6 +691,8 @@ class App:
                 messagebox.showerror("Download failed", value)
             else:
                 self.tree.set(iid, kind, value)
+        while not self.previews.empty():
+            self.show_preview(*self.previews.get())
         inbox = DATA / "inbox.txt"
         if inbox.exists():
             self.url.set(clean_url(inbox.read_text(encoding="utf-8")))

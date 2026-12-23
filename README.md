@@ -11,6 +11,8 @@ You don’t need to install Python. The app isn’t code-signed, so Windows may 
 ## Features
 - **Videos:** saved as MP4 in Best, 1080p, 720p or 480p (depending on what the video offers).
 - **Audio:** saved as MP3 with metadata. YouTube Music links work too.
+- **Preview:** see the thumbnail and title before downloading, plus the channel and length for single videos.
+- **Trim:** save just part of a single video or audio using hour, minute and second boxes. Trimming takes longer than a normal download.
 - **Playlists:** load a playlist, tick the items you want, and save them as video or audio (up to the first 500 items).
 - **Queue:** add several downloads, follow their progress, and cancel or retry them.
 - **Downloaded files:** a list of what you’ve saved. Double-click to open a file. Clearing the list doesn’t delete your files.
