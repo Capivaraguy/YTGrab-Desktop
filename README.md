@@ -1,4 +1,4 @@
-# YTGrab Desktop
+# <img src="icon.png" width="40" alt=""> YTGrab Desktop
 
 A small, Dracula-themed Windows app for saving YouTube and YouTube Music videos, audio and playlists. Paste a link, choose what you want and press the download button.
 

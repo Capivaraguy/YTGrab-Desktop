@@ -15,7 +15,7 @@ jobs:
         with:
           python-version: "3.13"
       - run: pip install pyinstaller==6.11.1
-      - run: pyinstaller --onefile --windowed --name YTGrab --add-binary "bin/yt-dlp.exe;bin" YTGrab.pyw
+      - run: pyinstaller --onefile --windowed --name YTGrab --icon icon.ico --add-binary "bin/yt-dlp.exe;bin" YTGrab.pyw
       - uses: actions/upload-artifact@v4
         with:
           name: YTGrab-Windows
