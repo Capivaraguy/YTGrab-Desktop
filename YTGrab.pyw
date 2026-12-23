@@ -395,7 +395,7 @@ class App:
     def schedule_preview(self):
         if self.preview_timer:
             self.root.after_cancel(self.preview_timer)
-        self.preview_timer = self.root.after(700, self.load_preview)
+        self.preview_timer = self.root.after(300, self.load_preview)
 
     def load_preview(self):
         self.preview_timer = None
@@ -414,37 +414,70 @@ class App:
                *cookie_args(self.cookie_source, self.cookie_file)]
         cmd += ["--yes-playlist", "--playlist-end", "1"] if playlist else ["--no-playlist"]
 
-        def run():
-            info, image = None, None
+        self.preview_data, self.photo = {}, None
+        previews = self.previews
+
+        def thumbnail(address):
+            try:
+                with urllib.request.urlopen(address, timeout=20) as reply:
+                    data = reply.read(5_000_000)
+                # Tk can't show JPG or WebP, so FFmpeg converts and resizes to PNG
+                return subprocess.run([str(BIN / "ffmpeg.exe"), "-loglevel", "error", "-i", "pipe:0",
+                                       "-vf", "scale=160:-1", "-frames:v", "1", "-c:v", "png",
+                                       "-f", "image2pipe", "pipe:1"], input=data, capture_output=True,
+                                      creationflags=NO_WINDOW, timeout=30).stdout
+            except (OSError, ValueError, TypeError, AttributeError, subprocess.TimeoutExpired):
+                return b""
+
+        shown = []  # set once the quick lookup has delivered a thumbnail
+
+        def quick():  # YouTube's lightweight oEmbed lookup: title, channel and thumbnail
+            link = url.replace("//music.youtube.com", "//www.youtube.com")
+            try:
+                query = urllib.parse.urlencode({"url": link, "format": "json"})
+                with urllib.request.urlopen("https://www.youtube.com/oembed?" + query, timeout=10) as reply:
+                    found = json.load(reply)
+                previews.put((key, {"title": found.get("title"), "channel": found.get("author_name")}, b""))
+                # the medium size is plenty for a 160 px preview
+                image = thumbnail(found.get("thumbnail_url", "").replace("/hqdefault.", "/mqdefault."))
+                if image:
+                    shown.append(True)
+                    previews.put((key, {}, image))
+            except (OSError, ValueError, TypeError, AttributeError):
+                pass  # private and unusual links are left to yt-dlp
+        first = threading.Thread(target=quick, daemon=True)
+        first.start()
+
+        def full():  # slower: adds the length, and covers anything the quick lookup missed
+            info, image = {}, b""
             try:
                 done = subprocess.run(cmd + ["--", url], capture_output=True, text=True, encoding="utf-8",
                                       errors="replace", creationflags=NO_WINDOW, timeout=60)
                 info = json.loads(done.stdout)
-                thumbs = info.get("thumbnails") or [{}]
-                address = info.get("thumbnail") or thumbs[-1].get("url")
-                with urllib.request.urlopen(address, timeout=20) as reply:
-                    data = reply.read(5_000_000)
-                # Tk can't show JPG or WebP, so FFmpeg converts and resizes to PNG
-                image = subprocess.run([str(BIN / "ffmpeg.exe"), "-loglevel", "error", "-i", "pipe:0",
-                                        "-vf", "scale=160:-1", "-frames:v", "1", "-c:v", "png",
-                                        "-f", "image2pipe", "pipe:1"], input=data, capture_output=True,
-                                       creationflags=NO_WINDOW, timeout=30).stdout
+                info = {"title": info.get("title"), "duration": info.get("duration"),
+                        "channel": info.get("channel") or info.get("uploader"),
+                        "thumbnail": info.get("thumbnail") or (info.get("thumbnails") or [{}])[-1].get("url")}
             except (OSError, ValueError, TypeError, AttributeError, subprocess.TimeoutExpired):
-                pass
-            self.previews.put((key, info, image))
-        threading.Thread(target=run, daemon=True).start()
+                info = {}
+            first.join()
+            if not shown and info.get("thumbnail"):
+                image = thumbnail(info["thumbnail"])
+            previews.put((key, {**info, "done": True}, image))
+        threading.Thread(target=full, daemon=True).start()
 
     def show_preview(self, key, info, image):
         if key != self.preview_key:  # the link changed while loading
             return
-        if not isinstance(info, dict):
-            return self.info.config(text="No preview available.")
-        lines = [info.get("title") or "Untitled"]
-        if not key[1]:
-            lines.append(info.get("channel") or info.get("uploader") or "Unknown channel")
-            self.duration = info.get("duration")
+        self.preview_data.update({k: v for k, v in info.items() if v})
+        data = self.preview_data
+        self.duration = data.get("duration")
+        lines = [data.get("title") or ("No preview available." if data.get("done") else "Loading preview...")]
+        if not key[1] and data.get("title"):
+            lines.append(data.get("channel") or "Unknown channel")
             if self.duration:
                 lines.append(f"Length: {clock(self.duration)}")
+            else:
+                lines.append("Length: unavailable" if data.get("done") else "Length: loading...")
         self.info.config(text="\n".join(lines))
         if image:
             try:
@@ -798,7 +831,7 @@ class App:
             self.last_clip = clip
             if not self.url.get() and clean_url(clip):
                 self.url.set(clean_url(clip))
-        self.root.after(500, self.tick)
+        self.root.after(200, self.tick)
 
 
 def register(remove=False):
