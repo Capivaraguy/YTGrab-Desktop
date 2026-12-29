@@ -1,3 +1,12 @@
+r"""YTGrab Desktop: a small Tkinter front end for yt-dlp (Windows).
+
+What it touches:
+  Network    yt-dlp (YouTube; GitHub for its JavaScript solver and updates), title
+             and thumbnail previews, a one-time FFmpeg download (checksum verified)
+  Disk       %LOCALAPPDATA%\YTGrabDesktop (settings, history, tools) and your download folders
+  Registry   HKCU\Software\Classes\ytgrabdesk (link handler for the browser button)
+  Processes  yt-dlp, ffmpeg and taskkill, always with argument lists (no shell)
+"""
 import base64, hashlib, json, os, queue, re, subprocess, sys, threading, urllib.parse, urllib.request, zipfile
 import tkinter as tk
 from pathlib import Path
@@ -6,13 +15,15 @@ from tkinter import filedialog, messagebox, ttk
 FROZEN = getattr(sys, "frozen", False)  # True inside the built .exe
 ROOT = Path(sys.executable if FROZEN else __file__).resolve().parent
 DATA = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "YTGrabDesktop"
-# the .exe keeps its tools in the user's data folder, so it works as a single file
+# The .exe keeps its tools in the data folder; from source they sit next to the script
 BIN = DATA / "bin" if FROZEN else ROOT / "bin"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"}
 FFMPEG_URL = "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip"
 FFMPEG_SHA = "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd"
 
+
+# ----- Input checks and formatting -----
 
 def clean_url(text):
     """Return a YouTube link (also from a ytgrabdesk:// link), or an empty string."""
@@ -33,8 +44,8 @@ BROWSERS = {"Off": "", "Firefox": "firefox", "Chrome": "chrome", "Edge": "edge",
             "Opera": "opera", "Vivaldi": "vivaldi", "Chromium": "chromium", "Whale": "whale",
             "Cookies file (any browser)": "file"}
 FILE_HELP = ("1. Install a cookies.txt export extension you trust, such as \"Get cookies.txt LOCALLY\".\n"
-             "2. Sign in to YouTube (a private window keeps the export valid longer).\n"
-             "3. Export the youtube.com cookies in Netscape format.\n"
+             "2. Sign in to YouTube in a private window.\n"
+             "3. Export the youtube.com cookies in Netscape format, then close that window.\n"
              "4. Choose that file below.\n\n"
              "Keep the file private: it gives access to your signed-in account.")
 COOKIE_HELP = {
@@ -78,6 +89,8 @@ def clock(seconds):
     return f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes}:{seconds:02d}"
 
 
+# ----- yt-dlp command -----
+
 def build_command(job):
     playlist = job["kind"] == "playlist"
     name = "%(channel,uploader,artist|Unknown channel).60s - %(title).120s.%(ext)s"
@@ -88,15 +101,18 @@ def build_command(job):
         start, end = trim
         tag = f"{start:g}s-" + ("end" if end is None else f"{end:g}s")
         name = name.replace(".%(ext)s", f" (trim {tag}).%(ext)s")
+    # ejs:github lets yt-dlp fetch the script that solves YouTube's JavaScript challenges.
+    # The T| P| F| D| prefixes mark the output lines that App.worker reads.
     cmd = [str(BIN / "yt-dlp.exe"), "--ffmpeg-location", str(BIN), "--remote-components", "ejs:github",
            "--encoding", "utf-8", "--windows-filenames", "--newline", "--progress",
            "--replace-in-metadata", "channel,uploader", " - Topic$", "",
            "--progress-template", "download:P|%(progress._percent_str)s",
            "--print", "before_dl:T|%(title)s", "--print", "after_move:F|%(filepath)s",
            "--sleep-requests", "1", "-o", str(Path(job["folder"]) / name)]
-    if playlist:
+    if playlist:  # the pauses keep request rates low
         cmd += ["--yes-playlist", "--ignore-errors", "--playlist-items", job["items"],
-                "--sleep-interval", "3", "--max-sleep-interval", "8"]
+                "--sleep-interval", "3", "--max-sleep-interval", "8",
+                "--print", "after_move:D|%(playlist_index)d"]  # D| = finished item
     else:
         cmd += ["--no-playlist"]
     cmd += job["cookies"]
@@ -111,7 +127,9 @@ def build_command(job):
     return cmd + ["--", job["url"]]
 
 
-# Dracula palette (MUTED is a lighter "comment" tone so small text stays readable)
+# ----- Look and storage -----
+
+# Dracula palette; MUTED is lightened so small text stays readable
 BG, PANEL, FIELD, TEXT, MUTED = "#282a36", "#21222c", "#44475a", "#f8f8f2", "#a5afd1"
 PURPLE, PINK, GREEN, CYAN = "#bd93f9", "#ff79c6", "#50fa7b", "#8be9fd"
 FOLDERS = {"video": "Videos", "audio": "Audio", "playlist": "Playlists"}
@@ -127,94 +145,6 @@ def load_json(name, default):
 def save_json(name, value):
     DATA.mkdir(parents=True, exist_ok=True)
     (DATA / name).write_text(json.dumps(value), encoding="utf-8")
-
-
-# the capybara icon (64x64 PNG), kept here so the app stays a single file
-ICON = (
-    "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"
-)
 
 
 def apply_theme(root):
@@ -269,11 +199,20 @@ def make_tree(parent, columns, height):
     return box, tree
 
 
+def kill(proc):
+    """Stop a yt-dlp process and, with /T, the ffmpeg it started."""
+    subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], creationflags=NO_WINDOW)
+
+
 class App:
+    """The window. Background threads report back through queues that tick() reads."""
+
     def __init__(self, root):
         self.root, self.jobs, self.events = root, {}, queue.Queue()
         self.pending, self.current, self.last_clip = queue.Queue(), None, ""
-        self.entries, self.checked, self.loaded = [], set(), None
+        self.entries, self.checked, self.loaded, self.reading = [], set(), None, None
+        self.preview_key, self.preview_timer, self.duration = None, None, None
+        self.previews = queue.Queue()
         root.title("YTGrab Desktop")
         tall = root.winfo_screenheight() - 80
         root.geometry(f"780x{min(950, tall)}")
@@ -289,6 +228,17 @@ class App:
         self.folders = {k: tk.StringVar(value=saved.get(k, str(base / v))) for k, v in FOLDERS.items()}
         self.history = load_json("history.json", [])
 
+        self.build_ui()
+        self.url.trace_add("write", lambda *a: (self.forget_playlist(), self.schedule_preview()))
+        self.show_files()
+        self.refresh()
+        threading.Thread(target=self.worker, daemon=True).start()
+        self.tick()
+
+    # ----- Window layout -----
+
+    def build_ui(self):
+        root = self.root
         main = ttk.Frame(root, padding=16)
         main.pack(fill="both", expand=True)
         header = ttk.Frame(main)
@@ -310,7 +260,7 @@ class App:
         self.go = ttk.Button(row, style="Go.TButton", command=self.add)
         self.go.pack(side="left", padx=(8, 0))
 
-        opts = ttk.Frame(main)
+        self.opts = opts = ttk.Frame(main)
         opts.pack(fill="x")
         self.form_box = ttk.Frame(opts)
         for text, value in (("Videos", "video"), ("Audio only", "audio")):
@@ -322,7 +272,6 @@ class App:
         self.cookie_button.pack(side="right")
         self.show_cookie_source()
 
-        self.opts = opts
         self.trim_start = [tk.StringVar() for _ in range(3)]
         self.trim_end = [tk.StringVar() for _ in range(3)]
         self.trim_box = ttk.Frame(main)
@@ -340,8 +289,6 @@ class App:
         self.thumb.pack(side="left", padx=(0, 12))
         self.info = ttk.Label(self.preview, justify="left", wraplength=500)
         self.info.pack(side="left", anchor="w")
-        self.preview_key, self.preview_timer, self.duration = None, None, None
-        self.previews = queue.Queue()
 
         self.picker = ttk.Frame(main)
         tools = ttk.Frame(self.picker)
@@ -387,14 +334,29 @@ class App:
         box.pack(fill="both", expand=True)
         self.files.bind("<Double-1>", lambda e: self.open_file())
 
-        self.url.trace_add("write", lambda *a: (self.forget_playlist(), self.schedule_preview()))
-        self.show_files()
-        self.refresh()
-        threading.Thread(target=self.worker, daemon=True).start()
-        self.tick()
+    # ----- Mode switching -----
 
     def is_audio(self):
         return self.kind.get() == "audio" or (self.kind.get() == "playlist" and self.form.get() == "audio")
+
+    def refresh(self):
+        self.schedule_preview()
+        if self.kind.get() == "playlist":
+            self.trim_box.pack_forget()
+        else:
+            self.trim_box.pack(fill="x", pady=(8, 0), after=self.opts)
+        for w in (self.form_box, self.quality_box, self.picker):
+            w.pack_forget()
+        if self.kind.get() == "playlist":
+            self.form_box.pack(side="left")
+            self.picker.pack(fill="both", expand=True, pady=(8, 0), before=self.folder_frame)
+            self.root.geometry(f"{max(self.root.winfo_width(), 780)}x{max(self.root.winfo_height(), min(880, self.root.winfo_screenheight() - 80))}")
+        if not self.is_audio():
+            self.quality_box.pack(side="left")
+        self.go.config(text="Download selected" if self.loaded and self.kind.get() == "playlist"
+                       else "Show videos" if self.kind.get() == "playlist" else "Download")
+
+    # ----- Preview -----
 
     def schedule_preview(self):
         if self.preview_timer:
@@ -403,7 +365,7 @@ class App:
 
     def load_preview(self):
         self.preview_timer = None
-        url = clean_url(self.url.get()) if self.url.get().strip() else ""
+        url = clean_url(self.url.get())
         playlist = self.kind.get() == "playlist"
         key = (url, playlist) if url else None
         if key == self.preview_key:
@@ -490,22 +452,7 @@ class App:
             except tk.TclError:
                 pass
 
-    def refresh(self):
-        self.schedule_preview()
-        if self.kind.get() == "playlist":
-            self.trim_box.pack_forget()
-        else:
-            self.trim_box.pack(fill="x", pady=(8, 0), after=self.opts)
-        for w in (self.form_box, self.quality_box, self.picker):
-            w.pack_forget()
-        if self.kind.get() == "playlist":
-            self.form_box.pack(side="left")
-            self.picker.pack(fill="both", expand=True, pady=(8, 0), before=self.folder_frame)
-            self.root.geometry(f"{max(self.root.winfo_width(), 780)}x{max(self.root.winfo_height(), min(880, self.root.winfo_screenheight() - 80))}")
-        if not self.is_audio():
-            self.quality_box.pack(side="left")
-        self.go.config(text="Download selected" if self.loaded and self.kind.get() == "playlist"
-                       else "Show videos" if self.kind.get() == "playlist" else "Download")
+    # ----- Playlist picker -----
 
     def forget_playlist(self):
         if self.loaded:
@@ -535,6 +482,9 @@ class App:
                "--encoding", "utf-8"]
         cmd += cookie_args(self.cookie_source, self.cookie_file)
         typed = self.url.get()
+        if typed == self.reading:  # already on it: don't ask YouTube twice
+            return
+        self.reading = typed
 
         def run():
             done = None
@@ -544,11 +494,13 @@ class App:
                 info = json.loads(done.stdout)
                 titles = [(e or {}).get("title") or "Unavailable video" for e in info["entries"]]
                 self.events.put((None, "playlist", (typed, info.get("webpage_url") or url, info.get("title"), titles)))
-            except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
-                self.events.put((None, "status", cookie_problem(done.stderr if done else "")
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.TimeoutExpired):
+                self.events.put((None, "playlist_failed", cookie_problem(done.stderr if done else "")
                                  or "No playlist found. Check the link, or set up cookies."))
         self.status.set("Reading the playlist...")
         threading.Thread(target=run, daemon=True).start()
+
+    # ----- Folders and settings -----
 
     def pick_folder(self, key):
         chosen = filedialog.askdirectory(initialdir=self.folders[key].get())
@@ -559,6 +511,8 @@ class App:
     def save_settings(self):
         save_json("settings.json", {**{k: v.get() for k, v in self.folders.items()},
                                     "cookie_source": self.cookie_source, "cookie_file": self.cookie_file})
+
+    # ----- Cookies -----
 
     def show_cookie_source(self):
         name = "Cookies file" if BROWSERS.get(self.cookie_source) == "file" else self.cookie_source
@@ -648,6 +602,8 @@ class App:
         Path(self.folders[key].get()).mkdir(parents=True, exist_ok=True)
         os.startfile(self.folders[key].get())
 
+    # ----- Downloaded files -----
+
     def show_files(self):
         self.files.delete(*self.files.get_children())
         for i, path in enumerate(self.history):
@@ -667,6 +623,8 @@ class App:
         self.show_files()
         self.status.set("List cleared. Your files are still on disk.")
 
+    # ----- Download queue -----
+
     def add(self):
         url, kind = clean_url(self.url.get()), self.kind.get()
         if not url:
@@ -675,22 +633,23 @@ class App:
             return self.load_playlist(url)
         if kind == "playlist" and not self.checked:
             return self.status.set("Select at least one video.")
-        label, trim = url, None
-        if kind != "playlist":
+        trim = None
+        if kind == "playlist":
+            url, title = self.loaded
+            label = f"{title} ({len(self.checked)} items)"
+        else:
             try:
                 start, end = (parse_time(*(v.get() for v in group)) for group in (self.trim_start, self.trim_end))
             except ValueError:
                 return self.status.set("Use numbers only in the trim boxes.")
             if end is not None and end <= (start or 0):
                 return self.status.set("The trim end must be after the start.")
-            if self.duration and max(start or 0, end or 0) > self.duration + 1:
-                return self.status.set(f"The video is only {clock(self.duration)} long.")
+            length = self.duration if self.preview_key == (url, False) else None
+            if length and max(start or 0, end or 0) > length + 1:
+                return self.status.set(f"The video is only {clock(length)} long.")
             if start or end is not None:
                 trim = (start or 0, end)
-                label = f"{url} (trimmed)"
-        if kind == "playlist":
-            url, title = self.loaded
-            label = f"{title} ({len(self.checked)} items)"
+            label = f"{url} (trimmed)" if trim else url
         job = {"url": url, "kind": kind, "audio": self.is_audio(), "quality": self.quality.get(),
                "folder": self.folders[kind].get(), "items": ",".join(map(str, sorted(self.checked))),
                "cookies": cookie_args(self.cookie_source, self.cookie_file), "state": "Waiting", "proc": None, "trim": trim}
@@ -714,10 +673,13 @@ class App:
             if job["state"] != "Waiting":
                 continue
             self.current, last_error, code = iid, "", 1
+            done, blocked, stale = set(), False, False
             self.set_state(iid, "Starting")
             try:
                 job["proc"] = subprocess.Popen(build_command(job), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                                text=True, encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
+                if job["state"] == "Cancelled":  # cancelled while yt-dlp was starting
+                    kill(job["proc"])
                 item, number = "", 0
                 for line in job["proc"].stdout:
                     line = line.strip()
@@ -726,24 +688,36 @@ class App:
                         if job["kind"] == "playlist":
                             item = f"{number} of {job['items'].count(',') + 1}: "
                         else:
-                            self.events.put((iid, "title", line[2:]))
+                            self.events.put((iid, "title", line[2:] + (" (trimmed)" if job["trim"] else "")))
                     elif line.startswith("F|"):
                         self.events.put((None, "file", line[2:]))
+                    elif line.startswith("D|"):
+                        done.add(line[2:])
+                    elif "cookies are no longer valid" in line:
+                        stale = True
                     elif line.startswith("P|") and job["state"] != "Cancelled":
                         self.set_state(iid, item + line[2:].strip())
                     elif line.startswith("ERROR"):
                         last_error = line
+                        if "not a bot" in line or "rate-limited" in line:
+                            # stop now: --ignore-errors would go on to request every remaining video
+                            blocked = True
+                            kill(job["proc"])
+                            break
                 code = job["proc"].wait()
             except OSError as exc:
                 last_error = str(exc)
             self.current = None
+            if job["kind"] == "playlist" and code:  # Retry only what is left
+                job["items"] = ",".join(n for n in job["items"].split(",") if n not in done) or job["items"]
             if job["state"] == "Cancelled":
                 continue
-            if "not a bot" in last_error:
+            if blocked:
                 for other, waiting in list(self.jobs.items()):
                     if waiting["state"] == "Waiting":
                         self.set_state(other, "Stopped: bot check")
-                last_error = "YouTube bot check. Wait, or set up cookies."
+                last_error = ("Bot check: your cookies have expired. Export them again." if stale
+                              else "YouTube bot check. Wait a while before retrying.")
             self.set_state(iid, "Done" if code == 0 else "Failed")
             if code:
                 self.events.put((iid, "error", cookie_problem(last_error) or last_error or "Download failed."))
@@ -755,8 +729,8 @@ class App:
                 continue
             running = iid == self.current and job["proc"]
             self.set_state(iid, "Cancelled")
-            if running and job["proc"].poll() is None:  # /T also stops ffmpeg
-                subprocess.run(["taskkill", "/F", "/T", "/PID", str(job["proc"].pid)], creationflags=NO_WINDOW)
+            if running and job["proc"].poll() is None:
+                kill(job["proc"])
 
     def retry(self):
         for iid in self.tree.selection():
@@ -764,6 +738,8 @@ class App:
                 self.jobs[iid]["cookies"] = cookie_args(self.cookie_source, self.cookie_file)
                 self.set_state(iid, "Waiting")
                 self.pending.put(iid)
+
+    # ----- yt-dlp and FFmpeg setup -----
 
     def background(self, message, work):
         def run():
@@ -798,14 +774,26 @@ class App:
             return "FFmpeg is ready."
         self.background("Downloading FFmpeg...", work)
 
+    # ----- Event loop -----
+
     def tick(self):
+        try:
+            self.handle_events()
+        finally:  # an error must not stop all further updates
+            self.root.after(200, self.tick)
+
+    def handle_events(self):
         while not self.events.empty():
             iid, kind, value = self.events.get()
             if kind == "file":
                 self.history = [value] + [p for p in self.history if p != value]
                 save_json("history.json", self.history)
                 self.show_files()
+            elif kind == "playlist_failed":
+                self.reading = None
+                self.status.set(value)
             elif kind == "playlist":
+                self.reading = None
                 typed, url, title, titles = value
                 if typed == self.url.get():  # ignore if the link changed meanwhile
                     self.loaded, self.entries = (url, title), titles
@@ -821,10 +809,12 @@ class App:
                 self.tree.set(iid, kind, value)
         while not self.previews.empty():
             self.show_preview(*self.previews.get())
-        inbox = DATA / "inbox.txt"
+        inbox = DATA / "inbox.txt"  # written by a second launch, see main()
         if inbox.exists():
-            self.url.set(clean_url(inbox.read_text(encoding="utf-8")))
+            link = clean_url(inbox.read_text(encoding="utf-8"))
             inbox.unlink()
+            if link:
+                self.url.set(link)
             self.root.deiconify()
             self.root.lift()
         try:
@@ -835,10 +825,12 @@ class App:
             self.last_clip = clip
             if not self.url.get() and clean_url(clip):
                 self.url.set(clean_url(clip))
-        self.root.after(200, self.tick)
 
+
+# ----- Windows integration and startup -----
 
 def register(remove=False):
+    """Add or remove the ytgrabdesk:// handler for the current user."""
     import winreg
     base = r"Software\Classes\ytgrabdesk"
     if remove:
@@ -888,6 +880,96 @@ def main():
         if messagebox.askyesno("FFmpeg needed", "Download FFmpeg now? This is needed once (about 100 MB)."):
             app.get_ffmpeg()
     root.mainloop()
+
+
+# ----- Window and taskbar icon -----
+
+# 64x64 PNG, embedded so the app stays a single file
+ICON = (
+    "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"
+)
 
 
 if __name__ == "__main__":

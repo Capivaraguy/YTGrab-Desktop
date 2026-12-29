@@ -7,6 +7,9 @@
 // @grant        none
 // ==/UserScript==
 
+// Adds a button that hands the page's link to the app through ytgrabdesk://.
+// It makes no network requests of its own.
+
 (() => {
   const music = location.hostname === "music.youtube.com";
 
